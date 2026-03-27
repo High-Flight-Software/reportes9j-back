@@ -1,21 +1,15 @@
 // src/conversations/conversations.service.ts
+import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Conversation, ConversationDocument } from './conversation.schema';
 import OpenAI from 'openai';
-import axios from 'axios';
-import { Pool } from 'pg';
-import { Interval } from '@nestjs/schedule';
-import { Injectable, Logger } from '@nestjs/common';
 import { Workbook } from 'exceljs';
 import * as JSZip from 'jszip'; // ✅ FIX: evita default-import issue
 
 @Injectable()
 export class ConversationsService {
   private readonly openai: OpenAI;
-  private readonly allowedCompanyIds = [8]; // IDs para el webhook automático
-  private readonly webhookUrl: string;
-  private readonly pgPool: Pool;
   private readonly logger = new Logger(ConversationsService.name);
 
   constructor(
@@ -23,22 +17,7 @@ export class ConversationsService {
     private readonly conversationModel: Model<ConversationDocument>,
   ) {
     this.openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    this.webhookUrl =
-      process.env.OPPORTUNITY_WEBHOOK_URL || 'http://localhost:3002/cloudy/web-hook';
-
-    this.pgPool = new Pool({
-      host: process.env.DB_HOST,
-      port: 5432,
-      user: process.env.DB_USERNAME,
-      password: process.env.DB_PASSWORD,
-      database: process.env.DB_NAME,
-    });
-
-    this.pgPool.on('error', (err) => {
-      console.error('Postgres pool error', err);
-    });
-
-    console.log('✅ OpenAI inicializado');
+    console.log('✅ OpenAI inicializado para Reportes');
   }
 
   // ===========================================================================
@@ -122,10 +101,6 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
 
   // ===========================================================================
   // 3. GENERACIÓN DE REPORTE EXCEL
-  //
-  // ✅ Nuevo comportamiento:
-  // - generateReport(fecha) => XLSX de ese día (como antes)
-  // - generateReport(undefined, desde, hasta) => ZIP con 1 XLSX por día
   // ===========================================================================
   async generateReport(fecha?: string, desde?: string, hasta?: string): Promise<Buffer> {
     // Caso A: rango -> ZIP (1 archivo por día)
@@ -134,8 +109,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
       return this.generateZipReportsByDay(startDate, endDate);
     }
 
-    // Caso B: fecha puntual (como venías usando)
-    // Si no viene fecha, se usa últimas 24hs (tu lógica anterior)
+    // Caso B: fecha puntual
     return this.generateSingleReportXlsx(fecha);
   }
 
@@ -235,7 +209,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
   }
 
   // ===========================================================================
-  // 3.C) Construye el Excel desde conversaciones (TU LÓGICA ORIGINAL, reutilizable)
+  // 3.C) Construye el Excel desde conversaciones
   // ===========================================================================
   private async buildExcelFromConversations(conversations: any[]): Promise<{ buffer: Buffer }> {
     const stats: any = {
@@ -471,7 +445,6 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
   // ===========================================================================
   // Helpers para rango/días
   // ===========================================================================
-
   private buildRange(desde: string, hasta: string): { startDate: Date; endDate: Date } {
     const startDate = new Date(desde);
     startDate.setHours(0, 0, 0, 0);
@@ -509,158 +482,5 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
     const mm = String(d.getMonth() + 1).padStart(2, '0');
     const dd = String(d.getDate()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
-  }
-
-  // ===========================================================================
-  // 4. MÉTODOS AUXILIARES Y WEBHOOKS (los dejo intactos, no los tocamos)
-  // ===========================================================================
-
-  private extractJson(raw: string): string {
-    let trimmed = raw.trim();
-    const codeBlockMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (codeBlockMatch) trimmed = codeBlockMatch[1].trim();
-    trimmed = trimmed.replace(/^[“"](.*)[”"]$/s, '$1').trim();
-    return trimmed;
-  }
-
-  async reportAndSendOpportunitiesByDate(date: string): Promise<any[]> {
-    console.log(`\n🗓️ Inicio para fecha = ${date}`);
-
-    const baseFilter = {
-      origin: 'web',
-      companyId: { $in: this.allowedCompanyIds },
-      $expr: { $gt: [{ $size: '$messages' }, 3] },
-    };
-    const allConvs = await this.conversationModel.find(baseFilter).lean().exec();
-    console.log(`🗄️ Recuperadas ${allConvs.length} conversaciones`);
-
-    const byDate = allConvs.filter(
-      (conv) => new Date(conv.startedAt).toISOString().split('T')[0] === date,
-    );
-    console.log(`📅 Después del filtro de fecha: ${byDate.length}`);
-
-    const results: any[] = [];
-
-    for (const conv of byDate) {
-      const convId = conv._id.toString();
-
-      const { rowCount } = await this.pgPool.query(
-        'SELECT 1 FROM sent_conversations WHERE conv_id = $1',
-        [convId],
-      );
-      if (rowCount > 0) {
-        console.log(`⏭️ Conv ${convId} ya enviada, salto.`);
-        results.push({ convId, status: 'skipped (already sent)' });
-        continue;
-      }
-
-      const userMessages = (conv.messages || []).filter(
-        (m) => m.sender === 'user',
-      );
-      const snippet = userMessages
-        .map((m) => `${m.sender}: ${m.content}`)
-        .join('\n')
-        .slice(0, 25000);
-
-      let raw: string;
-      try {
-        const resp = await this.openai.chat.completions.create({
-          model: 'gpt-4o',
-          temperature: 0,
-          messages: [
-            {
-              role: 'system',
-              content: `Analizarás esta conversación. Si el cliente deja datos RESPONDERÁS ÚNICAMENTE con este JSON EXACTO, sin comentarios, sin backticks, nada más:
-{
-  "nombre": "<nombre completo>",
-  "telefono": "<número>",
-  "email": "<correo>",
-  "notas": "<aclaraciones>"
-}
-Si NO dejó datos, RESPONDE exactamente: SIN DATOS`,
-            },
-            { role: 'user', content: snippet },
-          ],
-        });
-        raw = resp.choices[0].message!.content || '';
-      } catch (err) {
-        console.error(`❌ Error OpenAI conv ${convId}:`, err);
-        results.push({ convId, status: 'error', error: err });
-        continue;
-      }
-
-      const cleaned = this.extractJson(raw);
-      if (cleaned === 'SIN DATOS') {
-        console.log(`⚠️ Conv ${convId} skipped (SIN DATOS)`);
-        results.push({ convId, status: 'skipped' });
-        continue;
-      }
-
-      let parsed: any;
-      try {
-        parsed = JSON.parse(cleaned);
-      } catch (err) {
-        console.error(`❌ JSON parse error conv ${convId}:`, err);
-        results.push({ convId, status: 'error', error: 'JSON parse error' });
-        continue;
-      }
-
-      const [firstName, ...rest] = (parsed.nombre || '').split(' ');
-      const lastName = rest.join(' ');
-      const fullConversation = (conv.messages || [])
-        .slice(2)
-        .map((m) => ({
-          sender: m.sender,
-          content: m.content,
-          createdAt: (m as any).createdAt,
-        }));
-      const payload = {
-        sale: {
-          client: {
-            firstName,
-            lastName,
-            phone: parsed.telefono || '',
-            email: parsed.email || '',
-          },
-        },
-        conversation: { messages: fullConversation },
-      };
-
-      console.log(`📤 Enviando payload conv ${convId}`);
-      try {
-        const resp = await axios.post(this.webhookUrl, payload);
-        console.log(`✅ Webhook responded for conv ${convId}:`, resp.data);
-
-        await this.pgPool.query(
-          'INSERT INTO sent_conversations(conv_id) VALUES($1)',
-          [convId],
-        );
-
-        results.push({ convId, status: 'ok', webhookResponse: resp.data });
-      } catch (err: any) {
-        console.error(
-          `❌ Webhook HTTP ERROR conv ${convId}:`,
-          err.message || err,
-        );
-        results.push({ convId, status: 'error', error: err.message || err });
-      }
-    }
-
-    console.log('🎯 Proceso finalizado. Summary:', results);
-    return results;
-  }
-
-  @Interval(60 * 60 * 1000)
-  private async handleHourlyOpportunities(): Promise<void> {
-    const today = new Date().toISOString().split('T')[0];
-    this.logger.log(`🕑 Worker horario: enviando oportunidades de ${today}`);
-    try {
-      const results = await this.reportAndSendOpportunitiesByDate(today);
-      this.logger.log(
-        `✅ Worker completado, envío: ${JSON.stringify(results)}`,
-      );
-    } catch (err: any) {
-      this.logger.error(`❌ Error en worker horario: ${err.message}`, err.stack);
-    }
   }
 }
