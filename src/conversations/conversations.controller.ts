@@ -1,19 +1,37 @@
 // src/conversations/conversations.controller.ts
-import { Body, Controller, Get, Post, Query, Res } from '@nestjs/common';
+import { BadRequestException, Controller, ForbiddenException, Get, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { AuthorizedRequest, ReportAccessGuard } from './report-access.guard';
 import { ConversationsService } from './conversations.service';
 import { Response } from 'express';
 
+function dateMs(value: string) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new BadRequestException();
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new BadRequestException();
+  return date.getTime();
+}
+
 @Controller('conversations')
+@UseGuards(ReportAccessGuard)
 export class ConversationsController {
-  constructor(private readonly conversationsService: ConversationsService) {}
+  constructor(private readonly conversationsService: ConversationsService, private readonly guard: ReportAccessGuard) {}
+
+  @Get('access')
+  access() {
+    return { authorized: true };
+  }
 
   @Get()
   async getFilteredConversations(
+    @Req() req: AuthorizedRequest,
     @Query('page') page = '1',
     @Query('limit') limit = '10',
     @Query('fecha') fecha?: string, // opcional
   ) {
-    const allowedCompanyIds = [8, 16];
+    if (fecha !== undefined) dateMs(fecha);
+    if (![page, limit].every(value => typeof value === 'string' && /^[1-9]\d{0,5}$/.test(value)) ||
+        Number(limit) > 100) throw new BadRequestException();
+    const allowedCompanyIds = [req.reportAccess.companyId];
     return this.conversationsService.getFilteredConversations(
       allowedCompanyIds,
       parseInt(page, 10),
@@ -33,20 +51,31 @@ export class ConversationsController {
    */
   @Get('report')
   async downloadReport(
+    @Req() req: AuthorizedRequest,
     @Res() res: Response,
     @Query('fecha') fecha?: string,
     @Query('desde') desde?: string,
     @Query('hasta') hasta?: string,
   ) {
-    // Prioridad: rango (si están ambos)
+    if (fecha !== undefined) dateMs(fecha);
+    if (desde !== undefined || hasta !== undefined) {
+      if (!desde || !hasta || fecha !== undefined) throw new BadRequestException();
+      const span = dateMs(hasta) - dateMs(desde);
+      if (span < 0 || span > 30 * 86400000) throw new BadRequestException();
+    }
     const isRange = Boolean(desde && hasta);
 
     const buffer = await this.conversationsService.generateReport(
+      req.reportAccess.companyId,
       fecha,
       desde,
       hasta,
     );
 
+    const current = await this.guard.authorize(req);
+    if (current.companyId !== req.reportAccess.companyId || current.userUuid !== req.reportAccess.userUuid) {
+      throw new ForbiddenException();
+    }
     if (isRange) {
       const zipName = `reportes_s9j_${desde}_al_${hasta}.zip`;
       return res
@@ -67,19 +96,5 @@ export class ConversationsController {
         'Content-Disposition': `attachment; filename="${fileName}"`,
       })
       .send(buffer);
-  }
-
-  /**
-   * Endpoint para procesar y enviar oportunidades por fecha.
-   * Ejemplo body: { "fecha": "2025-05-15" }
-   */
-  @Post('report-opportunities')
-  async reportAndSendOpportunities(@Body('fecha') fecha: string) {
-    if (!fecha) {
-      return { success: false, error: 'Falta el parámetro fecha (YYYY-MM-DD)' };
-    }
-    const result =
-      await this.conversationsService.reportAndSendOpportunitiesByDate(fecha);
-    return { success: true, result };
   }
 }
