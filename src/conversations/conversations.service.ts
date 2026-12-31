@@ -9,15 +9,16 @@ import * as JSZip from 'jszip'; // ✅ FIX: evita default-import issue
 
 @Injectable()
 export class ConversationsService {
-  private readonly openai: OpenAI;
+  private readonly openai?: OpenAI;
   private readonly logger = new Logger(ConversationsService.name);
 
   constructor(
     @InjectModel(Conversation.name)
     private readonly conversationModel: Model<ConversationDocument>,
   ) {
-    this.openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-    console.log('✅ OpenAI inicializado para Reportes');
+    if (process.env.S9J_REPORTS_AI_ENABLED === 'true') {
+      this.openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    }
   }
 
   // ===========================================================================
@@ -29,7 +30,7 @@ export class ConversationsService {
     limit: number,
     fecha?: string,
   ): Promise<{
-    conversations: ConversationDocument[];
+    conversations: Array<{ _id: unknown; state: string; startedAt: Date; messages: Array<{ sender: string; content: string }> }>;
     total: number;
     page: number;
     limit: number;
@@ -59,10 +60,10 @@ export class ConversationsService {
       .exec();
 
     const sanitized = conversations.map((conv) => ({
-      ...conv,
-      messages: (conv.messages || []).filter(
-        (m) => m.sender === 'user' || m.sender === 'assistant',
-      ),
+      _id: conv._id, state: conv.state, startedAt: conv.startedAt,
+      messages: (conv.messages || [])
+        .filter(m => (m.sender === 'user' || m.sender === 'assistant') && typeof m.content === 'string')
+        .map(m => ({ sender: m.sender, content: m.content })),
     }));
 
     const total = await this.conversationModel.countDocuments(filter);
@@ -102,21 +103,21 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
   // ===========================================================================
   // 3. GENERACIÓN DE REPORTE EXCEL
   // ===========================================================================
-  async generateReport(fecha?: string, desde?: string, hasta?: string): Promise<Buffer> {
+  async generateReport(companyId: number, fecha?: string, desde?: string, hasta?: string): Promise<Buffer> {
     // Caso A: rango -> ZIP (1 archivo por día)
     if (desde && hasta) {
       const { startDate, endDate } = this.buildRange(desde, hasta);
-      return this.generateZipReportsByDay(startDate, endDate);
+      return this.generateZipReportsByDay(companyId, startDate, endDate);
     }
 
     // Caso B: fecha puntual
-    return this.generateSingleReportXlsx(fecha);
+    return this.generateSingleReportXlsx(companyId, fecha);
   }
 
   // ===========================================================================
   // 3.A) Genera 1 XLSX (fecha puntual o últimas 24hs)
   // ===========================================================================
-  private async generateSingleReportXlsx(fecha?: string): Promise<Buffer> {
+  private async generateSingleReportXlsx(companyId: number, fecha?: string): Promise<Buffer> {
     let dateFilter = {};
     let logMessage: string;
 
@@ -138,7 +139,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
     this.logger.log(logMessage);
 
     const filter = {
-      companyId: 118, // S9J
+      companyId, // S9J
       ...dateFilter,
     };
 
@@ -161,7 +162,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
   // ===========================================================================
   // 3.B) Genera ZIP con 1 XLSX por cada día del rango [start..end]
   // ===========================================================================
-  private async generateZipReportsByDay(startDate: Date, endDate: Date): Promise<Buffer> {
+  private async generateZipReportsByDay(companyId: number, startDate: Date, endDate: Date): Promise<Buffer> {
     this.logger.log(
       `Generando ZIP de reportes por día desde ${startDate.toISOString()} hasta ${endDate.toISOString()}`,
     );
@@ -180,7 +181,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
       dayEnd.setHours(23, 59, 59, 999);
 
       const filter = {
-        companyId: 118,
+        companyId,
         startedAt: { $gte: dayStart, $lte: dayEnd },
       };
 
@@ -232,7 +233,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
       // 1. PREPARAR CHAT
       let firstBotSkipped = false;
       const cleanMessages = (conv.messages || []).filter((m) => {
-        if (m.sender === 'system') return false;
+        if (!['user', 'assistant', 'human', 'agent'].includes(m.sender) || typeof m.content !== 'string') return false;
         if (m.sender === 'assistant' && !firstBotSkipped) {
           firstBotSkipped = true;
           return false;
@@ -265,7 +266,7 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
       } else {
         const snippetForAI = fullChat.slice(0, 15000);
 
-        if (snippetForAI.trim()) {
+        if (this.openai && snippetForAI.trim()) {
           try {
             const resp = await this.openai.chat.completions.create({
               model: 'gpt-4o-mini',
@@ -285,11 +286,9 @@ Debes responder ÚNICAMENTE con un JSON válido con esta estructura:
               const parsed = JSON.parse(rawJson);
               analysis = { ...analysis, ...parsed };
             }
-          } catch (error) {
-            this.logger.error(
-              `Error analizando la conversación ${conv._id}:`,
-              error as any,
-            );
+          } catch {
+            this.logger.error('Análisis de reporte no disponible');
+
           }
         }
       }
